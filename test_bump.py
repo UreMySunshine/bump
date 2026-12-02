@@ -6,7 +6,8 @@ import sys
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 M = runpy.run_path(os.environ.get('BUMP_PATH', str(Path(__file__).with_name('bump'))), run_name='bump_test')
 G = M['check_brew'].__globals__
@@ -189,6 +190,36 @@ class Detectors(unittest.TestCase):
             G, run=lambda *a, **k: CompletedProcess([], 0, inventory),
         ):
             self.assertIsNone(M['_check_one'](spec))
+
+    def test_agy_checks_the_mac_release_for_the_current_architecture(self):
+        spec = next(s for s in G['SELF_SPECS'] if s[0] == 'agy')
+        for machine, arch in [('arm64', 'arm64'), ('x86_64', 'amd64')]:
+            with self.subTest(machine=machine), patch.object(G['shutil'], 'which', return_value='/bin/agy'), \
+                    patch.object(G['sys'], 'platform', 'darwin'), \
+                    patch.object(G['os'], 'uname', return_value=SimpleNamespace(machine=machine), create=True):
+                local = Mock(return_value='1.5.21')
+                manifest = Mock(return_value='{"version": "1.5.22"}')
+                with patch.dict(G, _cmd_version=local, http_text=manifest):
+                    tool = M['_check_one'](spec)
+                local.assert_called_once_with(['agy', '--version'])
+                manifest.assert_called_once_with(
+                    'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_%s.json' % arch)
+                self.assertEqual((tool.local, tool.latest), ('1.5.21', '1.5.22'))
+                self.assertTrue(tool.outdated)
+                self.assertEqual(tool.update_cmd, ['agy', 'update'])
+        with patch.object(G['shutil'], 'which', return_value=None):
+            self.assertIsNone(M['_check_one'](spec))
+
+    def test_agy_does_not_offer_updates_for_an_invalid_manifest(self):
+        spec = next(s for s in G['SELF_SPECS'] if s[0] == 'agy')
+        with patch.object(G['shutil'], 'which', return_value='/bin/agy'), \
+                patch.object(G['sys'], 'platform', 'darwin'), \
+                patch.object(G['os'], 'uname', return_value=SimpleNamespace(machine='arm64'), create=True), \
+                patch.dict(G, _cmd_version=lambda cmd: '1.5.21', http_text=lambda url: '{"version": "build 999"}'):
+            tool = M['_check_one'](spec)
+        self.assertEqual(tool.state, 'unknown')
+        self.assertEqual(tool.local, '1.5.21')
+        self.assertFalse(tool.outdated)
 
     def test_cua_driver_uses_its_selected_channel(self):
         spec = next(s for s in G['SELF_SPECS'] if s[0] == 'cua-driver')

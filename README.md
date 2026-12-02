@@ -6,11 +6,13 @@
 
 - Homebrew formula、cask 和依赖包清单。
 - 当前 npm 全局目录中的直接安装包清单。
-- Bun、rustup、Rust、uv、OpenCode、Pi、Claude Code、Cua Driver 和通过 uv 安装的 Browser Use 的版本检查。
+- Bun、rustup、Rust、uv、OpenCode、Pi、Claude Code、Antigravity CLI（`agy`）、Cua Driver 和通过 uv 安装的 Browser Use 的版本检查。
 - 深色、浅色、跟随终端三种主题，名称搜索、来源与状态筛选。
 - 更新前确认，逐项显示等待、执行、下载、安装及成功或失败状态，保留本次会话的结果。
 
 主要在 macOS 上验证。独立工具的不同安装渠道可能需要使用原包管理器升级；网络或版本查询失败会显示“未知”。
+
+在 macOS 上，Bump 用 `agy --version` 读取本地版本，并按处理器架构查询 [Google 官方安装脚本](https://antigravity.google/cli/install.sh)使用的发布清单。确认更新后才执行 `agy update`。
 
 ## 浏览器与桌面自动化工具
 

@@ -23,7 +23,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 HTTP_TIMEOUT = 20
@@ -325,6 +325,21 @@ def _browser_use_installation():
     return version, "[required: ==%s]" % version in details
 
 
+def _agy_latest():
+    if sys.platform != "darwin":
+        raise RuntimeError("目前仅支持检查 macOS 上的 agy")
+    arch = {"arm64": "arm64", "x86_64": "amd64"}.get(os.uname().machine)
+    if not arch:
+        raise RuntimeError("不支持当前 macOS 架构")
+    # Google 官方安装脚本按架构读取此发布清单。
+    url = ("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
+           "/manifests/darwin_%s.json" % arch)
+    version = json.loads(http_text(url)).get("version")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise RuntimeError("agy 发布清单未提供有效版本")
+    return version
+
+
 # 仅对用户明确指定的独立安装路径使用官方安装脚本。
 UV_STANDALONE_PATH = os.environ.get("BUMP_UV_STANDALONE_PATH", "")
 
@@ -362,6 +377,7 @@ SELF_SPECS = [
      ["pi", "update", "--self"], "pi"),
     ("claude", "Claude Code", lambda: _cmd_version(["claude", "--version"]),
      lambda: npm_latest("@anthropic-ai/claude-code"), ["claude", "update"], "claude"),
+    ("agy", "agy", lambda: _cmd_version(["agy", "--version"]), _agy_latest, ["agy", "update"], "agy"),
     ("cua-driver", "cua-driver", lambda: _cmd_version(["cua-driver", "--version"]),
      lambda: command_json(["cua-driver", "check-update", "--json"]),
      ["cua-driver", "update", "--apply"], "cua-driver"),
