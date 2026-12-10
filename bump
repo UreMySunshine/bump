@@ -23,7 +23,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.6"
+VERSION = "0.1.7"
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 HTTP_TIMEOUT = 20
@@ -325,6 +325,33 @@ def _browser_use_installation():
     return version, "[required: ==%s]" % version in details
 
 
+def _claude_channel():
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    path = Path(config_dir) / "settings.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "latest"
+    channel = data.get("autoUpdatesChannel") if isinstance(data, dict) else None
+    return channel if channel in ("latest", "stable") else "latest"
+
+
+def _claude_latest():
+    executable = shutil.which("claude")
+    if executable:
+        try:
+            parts = Path(executable).resolve().parts
+        except OSError:
+            parts = Path(executable).parts
+        if "node_modules" in parts:
+            return npm_latest("@anthropic-ai/claude-code")
+    channel = _claude_channel()
+    version = http_text("https://downloads.claude.ai/claude-code-releases/%s" % channel).strip()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version):
+        raise RuntimeError("Claude Code 发布源未提供有效版本")
+    return version
+
+
 def _agy_latest():
     if sys.platform != "darwin":
         raise RuntimeError("目前仅支持检查 macOS 上的 agy")
@@ -376,7 +403,7 @@ SELF_SPECS = [
     ("pi", "pi", _pi_local, lambda: npm_latest("@earendil-works/pi-coding-agent"),
      ["pi", "update", "--self"], "pi"),
     ("claude", "Claude Code", lambda: _cmd_version(["claude", "--version"]),
-     lambda: npm_latest("@anthropic-ai/claude-code"), ["claude", "update"], "claude"),
+     _claude_latest, ["claude", "update"], "claude"),
     ("agy", "agy", lambda: _cmd_version(["agy", "--version"]), _agy_latest, ["agy", "update"], "agy"),
     ("cua-driver", "cua-driver", lambda: _cmd_version(["cua-driver", "--version"]),
      lambda: command_json(["cua-driver", "check-update", "--json"]),
@@ -600,6 +627,88 @@ def print_plain(tools, errors, color=True):
 def print_progress(frame, count):
     sys.stdout.write("\r  %s  正在检测… 已发现 %d 项" % (SPINNER[frame % len(SPINNER)], count))
     sys.stdout.flush()
+
+
+def run_update_all(tools, errors, color=True):
+    pal = Palette(color and sys.stdout.isatty())
+    targets = [t for t in sorted(tools, key=lambda t: t.sort_key) if t.outdated]
+
+    print()
+    print("  " + pal.bold(pal.accent("BUMP")) + pal.dim("  ·  update all"))
+    print(pal.dim("  " + "─" * 66))
+
+    for group, message in errors:
+        print("  %s %s: %s" % (pal.err("!"), group, message))
+
+    if not targets:
+        print("  " + pal.ok("✓") + " 没有需要更新的项目")
+        print()
+        return 1 if errors else 0
+
+    width = max([len(t.name) for t in targets] + [12])
+    print("  发现 %s 个可更新项目：" % pal.warn(str(len(targets))))
+    for tool in targets:
+        print("  %s %-*s %s %s %s" % (
+            pal.warn("↑"), width, tool.name,
+            pal.dim(short_version(tool.local)),
+            pal.dim("→"), pal.ok(short_version(tool.latest)),
+        ))
+    print(pal.dim("  " + "─" * 66))
+
+    failures = []
+    live = pal.enabled
+    total = len(targets)
+    for index, tool in enumerate(targets, 1):
+        prefix = "[%d/%d] %s" % (index, total, tool.name)
+        if live:
+            sys.stdout.write("  %s %s %s" % (pal.accent("…"), prefix, pal.dim("正在执行")))
+            sys.stdout.flush()
+        else:
+            print("  %s %s" % (pal.accent("…"), prefix), flush=True)
+
+        stage = ["正在执行"]
+
+        def on_output(line, _stage=stage, _prefix=prefix):
+            new_stage = update_stage(line)
+            if new_stage:
+                _stage[0] = new_stage
+            if live:
+                sys.stdout.write("\r\033[2K  %s %s %s %s" % (
+                    pal.accent("…"), _prefix, pal.dim(_stage[0]), pal.dim(line[:48])))
+                sys.stdout.flush()
+
+        try:
+            ok, message = run_update(tool, on_output)
+        except Exception as exc:
+            ok, message = False, str(exc)
+
+        if live:
+            sys.stdout.write("\r\033[2K")
+        if ok:
+            print("  %s %s %s" % (
+                pal.ok("✓"), prefix,
+                pal.dim("%s → %s" % (short_version(tool.local), short_version(tool.latest))),
+            ))
+        else:
+            failures.append((tool, message))
+            summary = message.splitlines()[-1][:80] if message else "更新失败"
+            print("  %s %s %s" % (pal.err("✗"), prefix, pal.err(summary)))
+
+    print(pal.dim("  " + "─" * 66))
+    succeeded = total - len(failures)
+    print("  更新完成：%s   %s" % (
+        pal.ok("%d 成功" % succeeded),
+        pal.err("%d 失败" % len(failures)) if failures else pal.dim("0 失败"),
+    ))
+    if failures:
+        print()
+        for tool, message in failures:
+            print("  %s %s" % (pal.err("✗"), pal.bold(tool.name)))
+            print("    命令：%s" % (" ".join(tool.update_cmd or []) or "(无)"))
+            for line in (message or "").splitlines()[-15:]:
+                print("    %s" % line)
+    print()
+    return 1 if (failures or errors) else 0
 
 
 from rich.text import Text
@@ -1068,6 +1177,8 @@ def main(argv):
         prog="bump",
         description="检查并更新本机安装的 Homebrew 包、npm 全局包和独立工具",
     )
+    parser.add_argument("command", nargs="?", choices=("update",),
+                        help="可选子命令：update 直接更新所有可更新项目")
     parser.add_argument("--version", action="version", version="bump " + VERSION)
     parser.add_argument("-c", "--check", action="store_true",
                         help="只打印检查结果，不进入交互界面")
@@ -1075,14 +1186,22 @@ def main(argv):
     parser.add_argument("--no-color", action="store_true", help="关闭彩色输出")
     args = parser.parse_args(argv)
 
-    interactive = not (args.check or args.json) and sys.stdout.isatty() and sys.stdin.isatty()
+    if args.command == "update" and (args.check or args.json):
+        parser.error("update 不能与 --check 或 --json 同时使用")
+
+    interactive = (not args.command and not (args.check or args.json)
+                   and sys.stdout.isatty() and sys.stdin.isatty())
 
     if interactive:
         return run_tui() or 0
 
-    tools, errors = gather_blocking(None if args.json else print_progress)
-    if not args.json:
+    show_progress = not args.json and (args.command != "update" or (not args.no_color and sys.stdout.isatty()))
+    tools, errors = gather_blocking(print_progress if show_progress else None)
+    if show_progress:
         sys.stdout.write("\r" + " " * 60 + "\r")
+
+    if args.command == "update":
+        return run_update_all(tools, errors, color=not args.no_color)
 
     if args.json:
         payload = [

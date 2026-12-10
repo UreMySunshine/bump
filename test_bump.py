@@ -191,6 +191,52 @@ class Detectors(unittest.TestCase):
         ):
             self.assertIsNone(M['_check_one'](spec))
 
+    def test_claude_checks_native_release_channel_and_npm_fallback(self):
+        from tempfile import TemporaryDirectory
+        spec = next(s for s in G['SELF_SPECS'] if s[0] == 'claude')
+        with TemporaryDirectory() as directory:
+            config_dir = Path(directory)
+            for configured, expected_channel, latest in [
+                (None, 'latest', '2.1.341\n'),
+                ({'autoUpdatesChannel': 'stable'}, 'stable', '2.1.332\n'),
+                ({'autoUpdatesChannel': 'other'}, 'latest', '2.1.341\n'),
+            ]:
+                settings = config_dir / 'settings.json'
+                if configured is None:
+                    settings.unlink(missing_ok=True)
+                else:
+                    settings.write_text(json.dumps(configured))
+                with self.subTest(configured=configured), \
+                        patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(config_dir)}), \
+                        patch.object(G['shutil'], 'which', return_value='/Users/demo/.local/bin/claude'):
+                    http = Mock(return_value=latest)
+                    with patch.dict(G, _cmd_version=lambda cmd: '2.1.340 (Claude Code)', http_text=http):
+                        tool = M['_check_one'](spec)
+                http.assert_called_once_with(
+                    'https://downloads.claude.ai/claude-code-releases/%s' % expected_channel)
+                self.assertEqual((tool.local, tool.latest), ('2.1.340 (Claude Code)', latest.strip()))
+                self.assertEqual(tool.outdated, expected_channel == 'latest')
+                self.assertEqual(tool.update_cmd, ['claude', 'update'])
+
+            with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(config_dir)}), \
+                    patch.object(G['shutil'], 'which', return_value='/Users/demo/.local/bin/claude'), \
+                    patch.dict(G, _cmd_version=lambda cmd: '2.1.340 (Claude Code)',
+                               http_text=lambda url: '<html>error</html>'):
+                tool = M['_check_one'](spec)
+            self.assertEqual(tool.state, 'unknown')
+            self.assertFalse(tool.outdated)
+
+            npm_bin = config_dir / 'node_modules' / '@anthropic-ai' / 'claude-code' / 'cli.js'
+            npm_bin.parent.mkdir(parents=True)
+            npm_bin.touch()
+            npm = Mock(return_value='2.1.345')
+            with patch.object(G['shutil'], 'which', return_value=str(npm_bin)), \
+                    patch.dict(G, _cmd_version=lambda cmd: '2.1.340 (Claude Code)', npm_latest=npm):
+                tool = M['_check_one'](spec)
+            npm.assert_called_once_with('@anthropic-ai/claude-code')
+            self.assertEqual(tool.latest, '2.1.345')
+            self.assertTrue(tool.outdated)
+
     def test_agy_checks_the_mac_release_for_the_current_architecture(self):
         spec = next(s for s in G['SELF_SPECS'] if s[0] == 'agy')
         for machine, arch in [('arm64', 'arm64'), ('x86_64', 'amd64')]:
@@ -290,6 +336,69 @@ class Detectors(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('更新超时', message)
         self.assertIn('Downloading demo', message)
+
+    def test_cli_update_command_updates_outdated_tools_and_reports_failures(self):
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+
+        fresh = M['Tool']('brew:fresh', 'brew', 'fresh', ['brew', 'upgrade', 'fresh'])
+        fresh.local, fresh.latest = '1.0', '1.0'
+        outdated_ok = M['Tool']('self:claude', 'self', 'Claude Code', ['claude', 'update'])
+        outdated_ok.local, outdated_ok.latest = '2.1.340 (Claude Code)', '2.1.341'
+        outdated_fail = M['Tool']('npm:demo', 'npm', 'demo', ['npm', 'install', '-g', 'demo@latest'])
+        outdated_fail.local, outdated_fail.latest = '1.0', '2.0'
+
+        # 无可更新项时返回 0 且不调用 run_update
+        buf = io.StringIO()
+        with patch.dict(G, gather_blocking=lambda cb=None: ([fresh], []),
+                        run_update=lambda *a: self.fail('无可更新项时不应执行升级')), \
+                redirect_stdout(buf):
+            code = M['main'](['update', '--no-color'])
+        self.assertEqual(code, 0)
+        self.assertIn('没有需要更新的项目', buf.getvalue())
+
+        # 有可更新项且全部成功时返回 0
+        called = []
+        def fake_ok(tool, on_output=None):
+            called.append(tool.name)
+            if on_output:
+                on_output('Installing update')
+            return True, 'done'
+        buf = io.StringIO()
+        with patch.dict(G, gather_blocking=lambda cb=None: ([fresh, outdated_ok], []), run_update=fake_ok), \
+                redirect_stdout(buf):
+            code = M['main'](['update', '--no-color'])
+        self.assertEqual(code, 0)
+        self.assertEqual(called, ['Claude Code'])
+        self.assertIn('1 成功', buf.getvalue())
+        self.assertNotIn('\x1b[', buf.getvalue())
+
+        # 部分失败时不中断其余项目，打印失败详情并返回 1
+        called = []
+        def fake_mixed(tool, on_output=None):
+            called.append(tool.name)
+            if tool.name == 'demo':
+                return False, 'permission denied'
+            return True, 'ok'
+        buf = io.StringIO()
+        with patch.dict(G, gather_blocking=lambda cb=None: ([fresh, outdated_fail, outdated_ok], []),
+                        run_update=fake_mixed), \
+                redirect_stdout(buf):
+            code = M['main'](['update', '--no-color'])
+        self.assertEqual(code, 1)
+        self.assertEqual(called, ['demo', 'Claude Code'])
+        output = buf.getvalue()
+        self.assertIn('1 成功', output)
+        self.assertIn('1 失败', output)
+        self.assertIn('permission denied', output)
+        self.assertIn('npm install -g demo@latest', output)
+
+        # update 与 --check / --json 互斥
+        for bad_argv in (['update', '--check'], ['update', '--json']):
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                M['main'](bad_argv)
+            self.assertEqual(ctx.exception.code, 2)
 
 
 class Interface(unittest.IsolatedAsyncioTestCase):

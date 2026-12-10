@@ -13,6 +13,7 @@
 主要在 macOS 上验证。独立工具的不同安装渠道可能需要使用原包管理器升级；网络或版本查询失败会显示“未知”。
 
 在 macOS 上，Bump 用 `agy --version` 读取本地版本，并按处理器架构查询 [Google 官方安装脚本](https://antigravity.google/cli/install.sh)使用的发布清单。确认更新后才执行 `agy update`。
+Claude Code 原生安装默认查询官方发布源 `downloads.claude.ai/claude-code-releases/`（遵循 `~/.claude/settings.json` 中的 `autoUpdatesChannel`，默认 `latest`）；通过 npm 安装时查询 `@anthropic-ai/claude-code`。
 
 ## 浏览器与桌面自动化工具
 
@@ -85,14 +86,16 @@ python3 -m venv .venv
 “跟随终端”使用终端默认前景、背景及 ANSI 调色板，终端改变配色时随之变化；
 它不检测 macOS 系统外观，也不在 Bump 自带深浅配色之间自动切换。
 
-## 命令行检查
+## 命令行检查与更新
 
 ```sh
 ./bump --check --no-color
 ./bump --json
+./bump update
 ```
 
 检查模式不升级软件。文本模式发现可更新项时退出码为 1，否则为 0；JSON 模式退出码为 0，调用方需检查结果中的 errors。
+`bump update` 会自动检测并依次更新所有可更新项目（可搭配 `--no-color` 关闭彩色与动态刷新）；全部成功返回 0，出现检测错误或更新失败时返回 1。
 
 ## uv 独立安装凭据缺失
 
