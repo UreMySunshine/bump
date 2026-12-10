@@ -107,7 +107,7 @@ BUMP_UV_STANDALONE_PATH="$HOME/.local/bin/uv" ./bump
 ## 测试
 
 ```sh
-uv run --with textual==8.2.8 --python 3.14 python test_bump.py
+uv run --with textual==8.2.8 python test_bump.py
 ```
 
 测试模拟包清单和更新程序，不实际升级工具。
