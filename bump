@@ -23,7 +23,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.7"
+VERSION = "0.1.8"
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 HTTP_TIMEOUT = 20
@@ -181,10 +181,20 @@ def command_json(cmd, allowed=(0,)):
     return data
 
 
+def _brew_update():
+    result = run(['brew', 'update'])
+    if result is None:
+        raise RuntimeError('brew 无法执行或已超时')
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or 'brew update 退出码 %s' % result.returncode
+        raise RuntimeError(detail.splitlines()[-1][:120])
+
+
 def check_brew(publish):
     inventory = command_json(['brew', 'info', '--json=v2', '--installed'])
     problem = ''
     try:
+        _brew_update()
         outdated = command_json(['brew', 'outdated', '--json=v2'])
     except RuntimeError as exc:
         outdated = {}
@@ -352,6 +362,28 @@ def _claude_latest():
     return version
 
 
+def _codex_is_package_managed():
+    executable = shutil.which("codex")
+    if not executable:
+        return False
+    try:
+        parts = Path(executable).resolve().parts
+    except OSError:
+        parts = Path(executable).parts
+    return any(part in ("Cellar", "Caskroom", "node_modules") for part in parts)
+
+
+def _codex_latest():
+    data = json.loads(http_text("https://releases.openai.com/codex/channels/latest"))
+    raw = data.get("version") or data.get("tag_name") if isinstance(data, dict) else None
+    if not isinstance(raw, str):
+        raise RuntimeError("Codex 发布源未提供有效版本")
+    version = re.sub(r"^(?:rust-)?v", "", raw.strip())
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version):
+        raise RuntimeError("Codex 发布源未提供有效版本")
+    return version
+
+
 def _agy_latest():
     if sys.platform != "darwin":
         raise RuntimeError("目前仅支持检查 macOS 上的 agy")
@@ -404,6 +436,8 @@ SELF_SPECS = [
      ["pi", "update", "--self"], "pi"),
     ("claude", "Claude Code", lambda: _cmd_version(["claude", "--version"]),
      _claude_latest, ["claude", "update"], "claude"),
+    ("codex", "Codex CLI", lambda: _cmd_version(["codex", "--version"]),
+     _codex_latest, ["codex", "update"], "codex"),
     ("agy", "agy", lambda: _cmd_version(["agy", "--version"]), _agy_latest, ["agy", "update"], "agy"),
     ("cua-driver", "cua-driver", lambda: _cmd_version(["cua-driver", "--version"]),
      lambda: command_json(["cua-driver", "check-update", "--json"]),
@@ -418,6 +452,8 @@ def _check_one(spec):
     """未安装（可执行文件不在 PATH 中）时返回 None，不进入列表。"""
     key, name, local_fn, latest_fn, update_cmd, executable = spec
     if not shutil.which(executable):
+        return None
+    if key == "codex" and _codex_is_package_managed():
         return None
     tool = Tool(key, "self", name, update_cmd)
     if key == "uv":

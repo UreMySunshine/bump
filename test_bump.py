@@ -22,7 +22,7 @@ class Detectors(unittest.TestCase):
     def collect(self, fn, results):
         events = []
         with patch.object(G['shutil'], 'which', return_value=None), \
-                patch.dict(G, command_json=lambda *a, **k: next(results)):
+                patch.dict(G, _brew_update=lambda: None, command_json=lambda *a, **k: next(results)):
             M[fn](events.append)
         return [p for k, p in events if k == 'tool']
 
@@ -41,6 +41,58 @@ class Detectors(unittest.TestCase):
         self.assertEqual(tools[2].update_cmd, ['brew', 'upgrade', 'agent-desktop'])
         self.assertTrue(tools[1].dependency)
         self.assertEqual(tools[1].local, '1.0, 0.9')
+
+    def test_brew_updates_index_before_checking_outdated(self):
+        from subprocess import CompletedProcess
+        inventory = {'formulae': [
+            {'name': 'omp', 'full_name': 'can1357/tap/omp',
+             'installed': [{'version': '19.6.1', 'installed_on_request': True}]}],
+            'casks': []}
+        outdated = {'formulae': [{'name': 'can1357/tap/omp', 'current_version': '19.7.0'}], 'casks': []}
+        calls = []
+
+        def fake_run(cmd, timeout=None):
+            calls.append(cmd)
+            if cmd == ['brew', 'info', '--json=v2', '--installed']:
+                return CompletedProcess(cmd, 0, json.dumps(inventory), '')
+            if cmd == ['brew', 'update']:
+                return CompletedProcess(cmd, 0, 'Already up-to-date.\n', '')
+            if cmd == ['brew', 'outdated', '--json=v2']:
+                return CompletedProcess(cmd, 0, json.dumps(outdated), '')
+            self.fail('unexpected command: %r' % (cmd,))
+
+        events = []
+        with patch.dict(G, run=fake_run):
+            M['check_brew'](events.append)
+        self.assertEqual(calls, [
+            ['brew', 'info', '--json=v2', '--installed'],
+            ['brew', 'update'],
+            ['brew', 'outdated', '--json=v2'],
+        ])
+        tool, = [p for k, p in events if k == 'tool']
+        self.assertEqual((tool.name, tool.local, tool.latest), ('omp', '19.6.1', '19.7.0'))
+        self.assertTrue(tool.outdated)
+
+        # brew update 失败时跳过 brew outdated，并将本地清单保留为未知状态
+        calls.clear()
+        events = []
+
+        def fake_run_fail(cmd, timeout=None):
+            calls.append(cmd)
+            if cmd == ['brew', 'info', '--json=v2', '--installed']:
+                return CompletedProcess(cmd, 0, json.dumps(inventory), '')
+            if cmd == ['brew', 'update']:
+                return CompletedProcess(cmd, 1, '', 'Error: Failed to update tap\n')
+            self.fail('brew update 失败后不应继续执行: %r' % (cmd,))
+
+        with patch.dict(G, run=fake_run_fail):
+            M['check_brew'](events.append)
+        self.assertEqual(calls, [['brew', 'info', '--json=v2', '--installed'], ['brew', 'update']])
+        tool, = [p for k, p in events if k == 'tool']
+        self.assertEqual(tool.state, 'unknown')
+        self.assertFalse(tool.outdated)
+        self.assertIn('Failed to update tap', tool.reason)
+        self.assertEqual(sum(k == 'error' for k, _ in events), 1)
 
     def test_npm_complete(self):
         tools = self.collect('check_npm', iter([
@@ -112,7 +164,8 @@ class Detectors(unittest.TestCase):
                     raise value
                 return value
             events = []
-            with patch.object(G['shutil'], 'which', return_value=None), patch.dict(G, command_json=result):
+            with patch.object(G['shutil'], 'which', return_value=None), \
+                    patch.dict(G, _brew_update=lambda: None, command_json=result):
                 M[fn](events.append)
             tool = next(p for k, p in events if k == 'tool')
             self.assertEqual(tool.state, 'unknown')
@@ -236,6 +289,55 @@ class Detectors(unittest.TestCase):
             npm.assert_called_once_with('@anthropic-ai/claude-code')
             self.assertEqual(tool.latest, '2.1.345')
             self.assertTrue(tool.outdated)
+
+    def test_codex_checks_standalone_release_and_skips_package_managers(self):
+        from tempfile import TemporaryDirectory
+        spec = next(s for s in G['SELF_SPECS'] if s[0] == 'codex')
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            standalone_target = root / '.codex' / 'packages' / 'standalone' / 'releases' / '0.177.4' / 'bin' / 'codex'
+            standalone_target.parent.mkdir(parents=True)
+            standalone_target.touch()
+            standalone_link = root / '.local' / 'bin' / 'codex'
+            standalone_link.parent.mkdir(parents=True)
+            standalone_link.symlink_to(standalone_target)
+
+            http = Mock(return_value='{"tag_name": "rust-v0.178.0", "assets": []}')
+            with patch.object(G['shutil'], 'which', return_value=str(standalone_link)), \
+                    patch.dict(G, _cmd_version=lambda cmd: 'codex-cli 0.177.4', http_text=http):
+                tool = M['_check_one'](spec)
+            http.assert_called_once_with('https://releases.openai.com/codex/channels/latest')
+            self.assertEqual((tool.local, tool.latest), ('codex-cli 0.177.4', '0.178.0'))
+            self.assertTrue(tool.outdated)
+            self.assertEqual(tool.update_cmd, ['codex', 'update'])
+
+            with patch.object(G['shutil'], 'which', return_value=str(standalone_link)), \
+                    patch.dict(G, _cmd_version=lambda cmd: 'codex-cli 0.178.0',
+                               http_text=lambda url: '{"tag_name": "rust-v0.178.0"}'):
+                tool = M['_check_one'](spec)
+            self.assertFalse(tool.outdated)
+
+            with patch.object(G['shutil'], 'which', return_value=str(standalone_link)), \
+                    patch.dict(G, _cmd_version=lambda cmd: 'codex-cli 0.177.4',
+                               http_text=lambda url: '{"tag_name": "invalid"}'):
+                tool = M['_check_one'](spec)
+            self.assertEqual(tool.state, 'unknown')
+            self.assertFalse(tool.outdated)
+
+            for managed_parts in [
+                ('opt', 'homebrew', 'Caskroom', 'codex', '0.177.4', 'codex'),
+                ('opt', 'homebrew', 'Cellar', 'codex', '0.177.4', 'bin', 'codex'),
+                ('lib', 'node_modules', '@openai', 'codex', 'bin', 'codex.js'),
+            ]:
+                managed_target = root.joinpath(*managed_parts)
+                managed_target.parent.mkdir(parents=True, exist_ok=True)
+                managed_target.touch()
+                with self.subTest(managed=managed_parts), \
+                        patch.object(G['shutil'], 'which', return_value=str(managed_target)):
+                    self.assertIsNone(M['_check_one'](spec))
+
+        with patch.object(G['shutil'], 'which', return_value=None):
+            self.assertIsNone(M['_check_one'](spec))
 
     def test_agy_checks_the_mac_release_for_the_current_architecture(self):
         spec = next(s for s in G['SELF_SPECS'] if s[0] == 'agy')

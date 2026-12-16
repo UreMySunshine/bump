@@ -4,9 +4,9 @@
 
 ## 功能
 
-- Homebrew formula、cask 和依赖包清单。
+- Homebrew formula、cask 和依赖包清单（检查前同步 Homebrew 索引与第三方 tap）。
 - 当前 npm 全局目录中的直接安装包清单。
-- Bun、rustup、Rust、uv、OpenCode、Pi、Claude Code、Antigravity CLI（`agy`）、Cua Driver 和通过 uv 安装的 Browser Use 的版本检查。
+- Bun、rustup、Rust、uv、OpenCode、Pi、Claude Code、Codex CLI、Antigravity CLI（`agy`）、Cua Driver 和通过 uv 安装的 Browser Use 的版本检查。
 - 深色、浅色、跟随终端三种主题，名称搜索、来源与状态筛选。
 - 更新前确认，逐项显示等待、执行、下载、安装及成功或失败状态，保留本次会话的结果。
 
@@ -14,6 +14,7 @@
 
 在 macOS 上，Bump 用 `agy --version` 读取本地版本，并按处理器架构查询 [Google 官方安装脚本](https://antigravity.google/cli/install.sh)使用的发布清单。确认更新后才执行 `agy update`。
 Claude Code 原生安装默认查询官方发布源 `downloads.claude.ai/claude-code-releases/`（遵循 `~/.claude/settings.json` 中的 `autoUpdatesChannel`，默认 `latest`）；通过 npm 安装时查询 `@anthropic-ai/claude-code`。
+Codex CLI 独立安装查询官方发布源 `releases.openai.com/codex/channels/latest`，确认更新后执行 `codex update`；若通过 Homebrew 或 npm 安装则交由对应包管理器检查与更新。
 
 ## 浏览器与桌面自动化工具
 
