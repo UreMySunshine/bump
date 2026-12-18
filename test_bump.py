@@ -382,6 +382,77 @@ class Detectors(unittest.TestCase):
         self.assertTrue(tool.outdated)
         self.assertEqual(tool.update_cmd, ['cua-driver', 'update', '--apply'])
 
+    def test_fx_checks_release_channel_and_uses_its_own_upgrade(self):
+        spec = next(s for s in G['SELF_SPECS'] if s[0] == 'fx')
+        config = Mock(return_value={'kind': 'config', 'entries': [
+            {'key': 'update_channel', 'value': 'stable', 'origin': 'default'}]})
+        release = Mock(return_value='v0.0.21\n')
+        with patch.object(G['shutil'], 'which', return_value='/Users/demo/.local/bin/fx'), \
+                patch.dict(G, _cmd_version=lambda cmd: '0.0.20', command_json=config,
+                           http_text=release):
+            tool = M['_check_one'](spec)
+        config.assert_called_once_with(['fx', 'config', 'get', 'update_channel', '--json'])
+        release.assert_called_once_with('https://releases.fx.sh/latest.txt')
+        self.assertEqual((tool.local, tool.latest), ('0.0.20', '0.0.21'))
+        self.assertTrue(tool.outdated)
+        self.assertEqual(tool.update_cmd, ['fx', 'upgrade'])
+
+        with patch.object(G['shutil'], 'which', return_value='/Users/demo/.local/bin/fx'), \
+                patch.dict(G, _cmd_version=lambda cmd: '0.0.20', command_json=config,
+                           http_text=lambda url: 'v0.0.20\n'):
+            tool = M['_check_one'](spec)
+        self.assertFalse(tool.outdated)
+
+        with patch.object(G['shutil'], 'which', return_value=None):
+            self.assertIsNone(M['_check_one'](spec))
+
+    def test_fx_dev_channel_compares_commit_revision(self):
+        spec = next(s for s in G['SELF_SPECS'] if s[0] == 'fx')
+        config = {'kind': 'config', 'entries': [
+            {'key': 'update_channel', 'value': 'dev', 'origin': 'profile'}]}
+        manifest = json.dumps({'version': '0.0.20',
+                               'commit': '7a0afb6cbd34985d788518dc5a98c1d62ad4bc35',
+                               'build': 5743})
+        release = Mock(return_value=manifest)
+        with patch.object(G['shutil'], 'which', return_value='/fx'), \
+                patch.dict(G, _cmd_version=lambda cmd: '0.0.20-7a0afb6 (dev)',
+                           command_json=lambda cmd: config, http_text=release):
+            tool = M['_check_one'](spec)
+        release.assert_called_once_with('https://releases.fx.sh/dev.json')
+        self.assertEqual((tool.local, tool.latest),
+                         ('0.0.20-7a0afb6 (dev)', '0.0.20-7a0afb6 (dev)'))
+        self.assertFalse(tool.outdated)
+
+        for local in ('0.0.20-1111111 (dev)', '0.0.20'):
+            with self.subTest(local=local), \
+                    patch.object(G['shutil'], 'which', return_value='/fx'), \
+                    patch.dict(G, _cmd_version=lambda cmd, value=local: value,
+                               command_json=lambda cmd: config, http_text=release):
+                tool = M['_check_one'](spec)
+            self.assertTrue(tool.outdated)
+
+    def test_fx_invalid_release_marks_unknown(self):
+        spec = next(s for s in G['SELF_SPECS'] if s[0] == 'fx')
+        stable = {'kind': 'config', 'entries': [
+            {'key': 'update_channel', 'value': 'stable'}]}
+        with patch.object(G['shutil'], 'which', return_value='/fx'), \
+                patch.dict(G, _cmd_version=lambda cmd: '0.0.20',
+                           command_json=lambda cmd: stable,
+                           http_text=lambda url: 'build 999\n'):
+            tool = M['_check_one'](spec)
+        self.assertEqual((tool.state, tool.local), ('unknown', '0.0.20'))
+        self.assertFalse(tool.outdated)
+
+        dev = {'kind': 'config', 'entries': [
+            {'key': 'update_channel', 'value': 'dev'}]}
+        with patch.object(G['shutil'], 'which', return_value='/fx'), \
+                patch.dict(G, _cmd_version=lambda cmd: '0.0.20-7a0afb6 (dev)',
+                           command_json=lambda cmd: dev,
+                           http_text=lambda url: '{"version": "0.0.20", "commit": "bad"}'):
+            tool = M['_check_one'](spec)
+        self.assertEqual(tool.state, 'unknown')
+        self.assertFalse(tool.outdated)
+
     def test_cua_driver_update_skips_agent_setup_and_preserves_https_proxy(self):
         tool = M['Tool']('cua-driver', 'self', 'cua-driver')
         tool.update_cmd = [sys.executable, '-c',

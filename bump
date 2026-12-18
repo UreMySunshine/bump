@@ -23,7 +23,7 @@ import time
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.8"
+VERSION = "0.1.9"
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 HTTP_TIMEOUT = 20
@@ -399,6 +399,40 @@ def _agy_latest():
     return version
 
 
+def _fx_channel():
+    try:
+        data = command_json(["fx", "config", "get", "update_channel", "--json"])
+    except RuntimeError:
+        return "stable"
+    entries = data.get("entries", []) if isinstance(data, dict) else []
+    for entry in entries:
+        if (isinstance(entry, dict) and entry.get("key") == "update_channel"
+                and entry.get("value") in ("stable", "dev")):
+            return entry["value"]
+    return "stable"
+
+
+def _fx_latest():
+    channel = _fx_channel()
+    if channel == "dev":
+        data = json.loads(http_text("https://releases.fx.sh/dev.json"))
+        if not isinstance(data, dict):
+            raise RuntimeError("fx dev 发布清单未提供有效版本")
+        version = data.get("version")
+        commit = data.get("commit")
+        if not isinstance(version, str) or not isinstance(commit, str):
+            raise RuntimeError("fx dev 发布清单未提供有效版本")
+        version = re.sub(r"^v", "", version.strip())
+        if (not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+                or not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit)):
+            raise RuntimeError("fx dev 发布清单未提供有效版本")
+        return "%s-%s (dev)" % (version, commit[:7])
+    version = re.sub(r"^v", "", http_text("https://releases.fx.sh/latest.txt").strip())
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise RuntimeError("fx 发布源未提供有效版本")
+    return version
+
+
 # 仅对用户明确指定的独立安装路径使用官方安装脚本。
 UV_STANDALONE_PATH = os.environ.get("BUMP_UV_STANDALONE_PATH", "")
 
@@ -438,6 +472,8 @@ SELF_SPECS = [
      _claude_latest, ["claude", "update"], "claude"),
     ("codex", "Codex CLI", lambda: _cmd_version(["codex", "--version"]),
      _codex_latest, ["codex", "update"], "codex"),
+    ("fx", "fx", lambda: _cmd_version(["fx", "--version"]), _fx_latest,
+     ["fx", "upgrade"], "fx"),
     ("agy", "agy", lambda: _cmd_version(["agy", "--version"]), _agy_latest, ["agy", "update"], "agy"),
     ("cua-driver", "cua-driver", lambda: _cmd_version(["cua-driver", "--version"]),
      lambda: command_json(["cua-driver", "check-update", "--json"]),
@@ -458,6 +494,8 @@ def _check_one(spec):
     tool = Tool(key, "self", name, update_cmd)
     if key == "uv":
         tool.update_cmd, tool.description = uv_update_command()
+    if key == "fx":
+        tool.authoritative = True
     try:
         local = local_fn()
         if key == "browser-use":
