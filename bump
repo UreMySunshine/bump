@@ -20,10 +20,11 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.1.9"
+VERSION = "0.1.10"
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 HTTP_TIMEOUT = 20
@@ -112,6 +113,43 @@ def http_text(url):
 def npm_latest(package):
     quoted = urllib.parse.quote(package, safe="")
     return json.loads(http_text("https://registry.npmjs.org/%s/latest" % quoted))["version"]
+
+
+def _github_latest_tag(repo):
+    url = "https://github.com/%s/releases/latest" % repo
+    cache_key = ("github_latest_tag", repo)
+    with _http_lock:
+        cached = _http_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "bump/1.0"})
+    opener = urllib.request.build_opener(_NoRedirect)
+    location = None
+    try:
+        with opener.open(req, timeout=HTTP_TIMEOUT) as resp:
+            location = resp.geturl()
+    except urllib.error.HTTPError as exc:
+        if exc.code in (301, 302, 303, 307, 308) and exc.headers:
+            location = exc.headers.get("Location")
+        else:
+            raise
+    if not location:
+        raise RuntimeError("%s 发布源未返回版本跳转" % repo)
+    path = urllib.parse.urlparse(urllib.parse.urljoin(url, location)).path
+    m = re.search(r"/releases/tag/([^/]+)$", path)
+    if not m:
+        raise RuntimeError("%s 发布源未提供有效标签" % repo)
+    tag = urllib.parse.unquote(m.group(1)).strip()
+    if not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", tag):
+        raise RuntimeError("%s 发布源未提供有效版本" % repo)
+    with _http_lock:
+        _http_cache[cache_key] = tag
+    return tag
 
 
 def toml_version(text, section=None):
@@ -320,19 +358,279 @@ def _pi_local():
     return _cmd_version(["pi", "--version"])
 
 
-def _browser_use_installation():
+def _git_output(repo_dir, *args, timeout=60):
+    result = run(["git", "-C", str(repo_dir), *args], timeout=timeout)
+    if result is None or result.returncode != 0:
+        return None
+    return result.stdout.strip()
+
+
+def _git_is_ancestor(repo_dir, ancestor, descendant):
+    result = run(["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", ancestor, descendant], timeout=30)
+    return result is not None and result.returncode == 0
+
+
+def _git_remote_branch_sha(repo_dir, remote, branch):
+    result = run(["git", "-C", str(repo_dir), "ls-remote", remote, "refs/heads/%s" % branch])
+    if result is None:
+        raise RuntimeError("git 无法执行或已超时")
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "git ls-remote 退出码 %s" % result.returncode
+        raise RuntimeError(detail.splitlines()[-1][:120])
+    target_ref = "refs/heads/%s" % branch
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == target_ref and re.fullmatch(r"[0-9a-fA-F]{40}", parts[0]):
+            return parts[0]
+    raise RuntimeError("远程未找到分支 %s/%s" % (remote, branch))
+
+
+def _short_commit_pair(local_sha, remote_sha):
+    width = 7
+    while width < len(local_sha) and local_sha != remote_sha and local_sha[:width] == remote_sha[:width]:
+        width += 1
+    return local_sha[:width], remote_sha[:width]
+
+
+def _git_remote_and_branch(repo_dir):
+    upstream = _git_output(repo_dir, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if upstream and "/" in upstream:
+        return upstream.split("/", 1)
+    branch = _git_output(repo_dir, "symbolic-ref", "--quiet", "--short", "HEAD")
+    if not branch:
+        raise RuntimeError("仓库处于分离 HEAD，无法确定跟踪分支")
+    remote = _git_output(repo_dir, "config", "--get", "branch.%s.remote" % branch) or "origin"
+    return remote, branch
+
+
+def _omz_dir():
+    return Path(os.environ.get("ZSH") or os.path.expanduser("~/.oh-my-zsh"))
+
+
+def _omz_custom_dir():
+    return Path(os.environ.get("ZSH_CUSTOM") or (_omz_dir() / "custom"))
+
+
+def _check_oh_my_zsh():
+    zsh_dir = _omz_dir()
+    upgrade_script = zsh_dir / "tools" / "upgrade.sh"
+    if not (zsh_dir / ".git").exists() or not (zsh_dir / "oh-my-zsh.sh").is_file() or not upgrade_script.is_file():
+        return None
+    if not shutil.which("git") or not shutil.which("zsh"):
+        return None
+    tool = Tool(
+        "oh-my-zsh",
+        "self",
+        "Oh My Zsh",
+        ["zsh", str(upgrade_script), "-v", "minimal"],
+        authoritative=True,
+    )
+    try:
+        remote = _git_output(zsh_dir, "config", "--local", "--get", "oh-my-zsh.remote") or "origin"
+        branch = _git_output(zsh_dir, "config", "--local", "--get", "oh-my-zsh.branch") or "master"
+        local_sha = _git_output(zsh_dir, "rev-parse", branch) or _git_output(zsh_dir, "rev-parse", "HEAD")
+        if not local_sha or not re.fullmatch(r"[0-9a-fA-F]{40}", local_sha):
+            raise RuntimeError("无法读取本地提交版本")
+        tool.local = local_sha[:7]
+        tool.description = "%s/%s" % (remote, branch)
+        remote_sha = _git_remote_branch_sha(zsh_dir, remote, branch)
+        if local_sha != remote_sha and _git_is_ancestor(zsh_dir, remote_sha, local_sha):
+            tool.latest = tool.local
+        else:
+            tool.local, tool.latest = _short_commit_pair(local_sha, remote_sha)
+    except Exception as exc:
+        tool.state = "unknown"
+        tool.reason = str(exc).splitlines()[0][:56] or exc.__class__.__name__
+    return tool
+
+
+def _discover_omz_custom():
+    if not shutil.which("git"):
+        return []
+    custom_dir = _omz_custom_dir()
+    items = []
+    for kind, label in (("plugins", "Oh My Zsh 自定义插件"), ("themes", "Oh My Zsh 自定义主题")):
+        parent = custom_dir / kind
+        if not parent.is_dir():
+            continue
+        try:
+            entries = sorted(parent.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_dir() and (entry / ".git").exists():
+                items.append((kind, label, entry))
+    return items
+
+
+def _check_omz_custom(kind, label, repo_dir):
+    name = repo_dir.name
+    tool = Tool("omz-%s:%s" % (kind, name), "self", name, authoritative=True)
+    tool.description = label
+    try:
+        local_sha = _git_output(repo_dir, "rev-parse", "HEAD")
+        if not local_sha or not re.fullmatch(r"[0-9a-fA-F]{40}", local_sha):
+            raise RuntimeError("无法读取本地提交版本")
+        tool.local = local_sha[:7]
+        remote, branch = _git_remote_and_branch(repo_dir)
+        tool.description = "%s · %s/%s" % (label, remote, branch)
+        tool.update_cmd = ["git", "-C", str(repo_dir), "pull", "--ff-only", remote, branch]
+        remote_sha = _git_remote_branch_sha(repo_dir, remote, branch)
+        if local_sha != remote_sha and _git_is_ancestor(repo_dir, remote_sha, local_sha):
+            tool.latest = tool.local
+        else:
+            tool.local, tool.latest = _short_commit_pair(local_sha, remote_sha)
+    except Exception as exc:
+        tool.state = "unknown"
+        tool.reason = str(exc).splitlines()[0][:56] or exc.__class__.__name__
+    return tool
+
+
+def _nvm_dir():
+    return Path(os.environ.get("NVM_DIR") or os.path.expanduser("~/.nvm"))
+
+
+def _nvm_local_version(nvm_dir):
+    tag = _git_output(nvm_dir, "describe", "--tags", "--abbrev=0")
+    if tag and re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", tag):
+        return tag
+    package_json = nvm_dir / "package.json"
+    if package_json.is_file():
+        try:
+            version = json.loads(package_json.read_text(encoding="utf-8")).get("version")
+            if isinstance(version, str) and version.strip():
+                return "v" + version.strip().lstrip("v")
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _nvm_update_command(nvm_dir, remote, tag):
+    script = """set -eu
+git -C "$1" fetch --tags "$2"
+git -C "$1" checkout "$3"
+"""
+    return ["/bin/sh", "-c", script, "bump-nvm-update", str(nvm_dir), remote, tag]
+
+
+def _check_nvm():
+    nvm_dir = _nvm_dir()
+    if not (nvm_dir / ".git").exists() or not (nvm_dir / "nvm.sh").is_file():
+        return None
+    if not shutil.which("git"):
+        return None
+    tool = Tool("nvm", "self", "nvm")
+    try:
+        local = _nvm_local_version(nvm_dir)
+        if not local:
+            raise RuntimeError("无法读取本地版本")
+        tool.local = local
+        remote = "origin"
+        remotes = _git_output(nvm_dir, "remote")
+        if remotes:
+            remote_list = remotes.splitlines()
+            if "origin" not in remote_list:
+                remote = remote_list[0]
+        latest_tag = _github_latest_tag("nvm-sh/nvm")
+        tool.latest = latest_tag
+        tool.update_cmd = _nvm_update_command(nvm_dir, remote, latest_tag)
+        tool.description = "通过 git 检出目标版本标签，不修改 shell 配置"
+    except Exception as exc:
+        tool.state = "unknown"
+        tool.reason = str(exc).splitlines()[0][:56] or exc.__class__.__name__
+    return tool
+
+
+def _starship_is_package_managed():
+    executable = shutil.which("starship")
+    if not executable:
+        return False
+    try:
+        parts = Path(executable).resolve().parts
+    except OSError:
+        parts = Path(executable).parts
+    return any(part in ("Cellar", "Caskroom", ".cargo") for part in parts)
+
+
+def _starship_local():
+    output = _cmd_version(["starship", "--version"])
+    return output.splitlines()[0].strip() if output else None
+
+
+def _starship_latest():
+    return _github_latest_tag("starship/starship").lstrip("v")
+
+
+def _starship_update_command():
+    executable = shutil.which("starship")
+    try:
+        target = Path(executable).resolve() if executable else None
+    except OSError:
+        target = Path(executable) if executable else None
+    bin_dir = str(target.parent) if target else "/usr/local/bin"
+    script = """set -eu
+installer=$(mktemp)
+trap 'rm -f "$installer"' EXIT
+curl --proto '=https' --tlsv1.2 -fLsS https://starship.rs/install.sh -o "$installer"
+sh "$installer" -y -b "$1"
+"""
+    return ["/bin/sh", "-c", script, "bump-starship-update", bin_dir], (
+        "通过 Starship 官方安装脚本更新至原目录")
+
+
+def _discover_uv_tools():
+    if not shutil.which("uv"):
+        return []
     result = run(["uv", "tool", "list", "--show-paths", "--show-version-specifiers"])
     if result is None or result.returncode != 0:
         raise RuntimeError("无法读取 uv 工具清单")
-    entry = re.search(r"^browser-use v(\S+)([^\n]*)\n((?:- [^\n]+\n?)*)", result.stdout, re.MULTILINE)
-    if not entry:
-        return None
-    version, details, executables = entry.groups()
-    registered = re.search(r"^- browser-use(?:\.exe)? \((.+)\)$", executables, re.MULTILINE)
-    executable = shutil.which("browser-use")
-    if not registered or not executable or Path(registered[1]).resolve() != Path(executable).resolve():
-        return None
-    return version, "[required: ==%s]" % version in details
+    tools = []
+    entry_pattern = re.compile(r"^(\S+) v(\S+)([^\n]*)\n((?:- [^\n]+\n?)*)", re.MULTILINE)
+    exe_pattern = re.compile(r"^- (.+?) \((.+)\)$", re.MULTILINE)
+    for match in entry_pattern.finditer(result.stdout):
+        package, version, details, executables = match.groups()
+        pkg_name = re.sub(r"\[.*\]$", "", package)
+        pkg_norm = re.sub(r"[-_.]+", "-", pkg_name).lower()
+        registered = []
+        for exe_name, exe_path in exe_pattern.findall(executables):
+            lookup = re.sub(r"\.exe$", "", exe_name, flags=re.I)
+            registered.append((lookup, exe_path))
+        primary = [item for item in registered if re.sub(r"[-_.]+", "-", item[0]).lower() == pkg_norm]
+        candidates = primary or registered
+        verified = False
+        for lookup, exe_path in candidates:
+            executable = shutil.which(lookup)
+            if executable:
+                try:
+                    if Path(exe_path).resolve() == Path(executable).resolve():
+                        verified = True
+                        break
+                except OSError:
+                    continue
+        if not verified:
+            continue
+        pinned = "[required: ==%s]" % version in details
+        tools.append((pkg_name, version, pinned))
+    return tools
+
+
+def _check_uv_tool(package, version, pinned):
+    key = package if package == "browser-use" else "uv:%s" % package
+    tool = Tool(key, "self", package, ["uv", "tool", "upgrade", package])
+    tool.local = version
+    tool.description = "uv 工具（固定版本）" if pinned else "uv 工具"
+    try:
+        quoted = urllib.parse.quote(package, safe="")
+        latest = json.loads(http_text("https://pypi.org/pypi/%s/json" % quoted))["info"]["version"]
+        if not latest:
+            raise RuntimeError("无法获取最新版本")
+        tool.latest = latest
+        if pinned:
+            tool.update_cmd = ["uv", "tool", "install", "%s==%s" % (package, tool.latest)]
+    except Exception as exc:
+        tool.state = "unknown"
+        tool.reason = str(exc).splitlines()[0][:56] or exc.__class__.__name__
+    return tool
 
 
 def _claude_channel():
@@ -478,9 +776,7 @@ SELF_SPECS = [
     ("cua-driver", "cua-driver", lambda: _cmd_version(["cua-driver", "--version"]),
      lambda: command_json(["cua-driver", "check-update", "--json"]),
      ["cua-driver", "update", "--apply"], "cua-driver"),
-    ("browser-use", "browser-use", _browser_use_installation,
-     lambda: json.loads(http_text("https://pypi.org/pypi/browser-use/json"))["info"]["version"],
-     ["uv", "tool", "upgrade", "browser-use"], "browser-use"),
+    ("starship", "Starship", _starship_local, _starship_latest, None, "starship"),
 ]
 
 
@@ -491,17 +787,17 @@ def _check_one(spec):
         return None
     if key == "codex" and _codex_is_package_managed():
         return None
+    if key == "starship" and _starship_is_package_managed():
+        return None
     tool = Tool(key, "self", name, update_cmd)
     if key == "uv":
         tool.update_cmd, tool.description = uv_update_command()
+    elif key == "starship":
+        tool.update_cmd, tool.description = _starship_update_command()
     if key == "fx":
         tool.authoritative = True
     try:
         local = local_fn()
-        if key == "browser-use":
-            if local is None:
-                return None
-            local, pinned = local
         if not local:
             raise RuntimeError("无法读取本地版本")
         tool.local = local
@@ -513,8 +809,6 @@ def _check_one(spec):
         tool.latest = latest
         if not tool.latest:
             raise RuntimeError("无法获取最新版本")
-        if key == "browser-use" and pinned:
-            tool.update_cmd = ["uv", "tool", "install", "browser-use==%s" % tool.latest]
     except Exception as exc:
         tool.state = "unknown"
         tool.reason = str(exc).splitlines()[0][:56] or exc.__class__.__name__
@@ -522,8 +816,19 @@ def _check_one(spec):
 
 
 def check_self(publish):
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(SELF_SPECS)) as pool:
-        futures = [pool.submit(_check_one, spec) for spec in SELF_SPECS]
+    tasks = [lambda spec=spec: _check_one(spec) for spec in SELF_SPECS]
+    tasks.extend([_check_oh_my_zsh, _check_nvm])
+    for kind, label, repo_dir in _discover_omz_custom():
+        tasks.append(lambda k=kind, l=label, d=repo_dir: _check_omz_custom(k, l, d))
+    try:
+        uv_tools = _discover_uv_tools()
+    except RuntimeError as exc:
+        publish(("error", ("self", str(exc))))
+        uv_tools = []
+    for pkg, version, pinned in uv_tools:
+        tasks.append(lambda p=pkg, v=version, pin=pinned: _check_uv_tool(p, v, pin))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(len(tasks), 1)) as pool:
+        futures = [pool.submit(fn) for fn in tasks]
         for future in concurrent.futures.as_completed(futures):
             tool = future.result()
             if tool is not None:

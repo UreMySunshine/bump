@@ -219,30 +219,278 @@ class Detectors(unittest.TestCase):
         with patch.object(G['shutil'], 'which', side_effect=installed.get), \
                 patch.dict(G, SELF_SPECS=[s for s in G['SELF_SPECS'] if s[0] in ('uv', 'opencode')],
                            _cmd_version=lambda cmd: '1.0',
+                           _discover_uv_tools=lambda: [],
                            http_text=lambda url: '{"info": {"version": "1.0"}}'):
             M['check_self'](events.append)
         self.assertEqual([p.key for k, p in events if k == 'tool'], ['uv'])
         self.assertEqual(sum(k == 'group_done' for k, _ in events), 1)
 
-    def test_browser_use_uses_its_uv_installation_and_preserves_exact_pins(self):
+    def test_uv_tools_discovers_all_verified_tools_and_preserves_exact_pins(self):
         from subprocess import CompletedProcess
-        spec = next(s for s in G['SELF_SPECS'] if s[0] == 'browser-use')
-        for specifier, command in [('', ['upgrade', 'browser-use']),
-                                   (' [required: ==1.0.2]', ['install', 'browser-use==1.0.6'])]:
-            with self.subTest(specifier=specifier):
-                inventory = ('browser-use v1.0.2%s (/uv/tools/browser-use)\n'
-                             '- browser-use (/uv/bin/browser-use)\n') % specifier
-                with patch.object(G['shutil'], 'which', return_value='/uv/bin/browser-use'), patch.dict(
-                    G, run=lambda *a, **k: CompletedProcess([], 0, inventory),
-                    http_text=lambda url: '{"info": {"version": "1.0.6"}}',
-                ):
-                    tool = M['_check_one'](spec)
-                self.assertEqual((tool.local, tool.latest), ('1.0.2', '1.0.6'))
-                self.assertEqual(tool.update_cmd, ['uv', 'tool'] + command)
-        with patch.object(G['shutil'], 'which', return_value='/pip/bin/browser-use'), patch.dict(
-            G, run=lambda *a, **k: CompletedProcess([], 0, inventory),
-        ):
-            self.assertIsNone(M['_check_one'](spec))
+        inventory = (
+            'browser-use v1.0.2 [required: ==1.0.2] (/uv/tools/browser-use)\n'
+            '- browser-use (/uv/bin/browser-use)\n'
+            '- browser-use-tui (/uv/bin/browser-use-tui)\n'
+            'ruff v0.11.0 (/uv/tools/ruff)\n'
+            '- ruff (/uv/bin/ruff)\n'
+            'httpie v3.2.2 (/uv/tools/httpie)\n'
+            '- http (/uv/bin/http)\n'
+            'shadowed v1.0.0 (/uv/tools/shadowed)\n'
+            '- shadowed (/uv/bin/shadowed)\n'
+        )
+        which_map = {
+            'uv': '/uv/bin/uv',
+            'browser-use': '/uv/bin/browser-use',
+            'ruff': '/uv/bin/ruff',
+            'http': '/uv/bin/http',
+            'shadowed': '/pip/bin/shadowed',
+        }
+        pypi = {
+            'https://pypi.org/pypi/browser-use/json': '{"info": {"version": "1.0.6"}}',
+            'https://pypi.org/pypi/ruff/json': '{"info": {"version": "0.11.4"}}',
+            'https://pypi.org/pypi/httpie/json': '{"info": {"version": "3.2.2"}}',
+        }
+        with patch.object(G['shutil'], 'which', side_effect=which_map.get), \
+                patch.dict(G, run=lambda *a, **k: CompletedProcess([], 0, inventory)):
+            discovered = M['_discover_uv_tools']()
+        self.assertEqual(discovered, [
+            ('browser-use', '1.0.2', True),
+            ('ruff', '0.11.0', False),
+            ('httpie', '3.2.2', False),
+        ])
+        with patch.dict(G, http_text=pypi.__getitem__):
+            tools = {t.name: t for t in (M['_check_uv_tool'](*item) for item in discovered)}
+        self.assertEqual(tools['browser-use'].key, 'browser-use')
+        self.assertEqual(tools['browser-use'].update_cmd, ['uv', 'tool', 'install', 'browser-use==1.0.6'])
+        self.assertTrue(tools['browser-use'].outdated)
+        self.assertEqual(tools['ruff'].key, 'uv:ruff')
+        self.assertEqual(tools['ruff'].update_cmd, ['uv', 'tool', 'upgrade', 'ruff'])
+        self.assertTrue(tools['ruff'].outdated)
+        self.assertFalse(tools['httpie'].outdated)
+
+        # 未固定版本的 browser-use 使用 uv tool upgrade
+        with patch.dict(G, http_text=pypi.__getitem__):
+            unpinned = M['_check_uv_tool']('browser-use', '1.0.2', False)
+        self.assertEqual(unpinned.update_cmd, ['uv', 'tool', 'upgrade', 'browser-use'])
+
+    def test_oh_my_zsh_and_custom_plugins_check_and_update(self):
+        import subprocess
+        from tempfile import TemporaryDirectory
+
+        def git(cwd, *args):
+            return subprocess.run(
+                ['git', '-C', str(cwd), *args],
+                check=True, capture_output=True, text=True,
+                env=dict(os.environ, GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='t@e.st',
+                         GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='t@e.st'),
+            ).stdout.strip()
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            # 1. 创建远程 bare 仓库与本地克隆（模拟 Oh My Zsh）
+            omz_remote = root / 'omz-remote.git'
+            omz_work = root / 'omz-work'
+            omz_dir = root / 'oh-my-zsh'
+            git(root, 'init', '--bare', '-b', 'master', str(omz_remote))
+            git(root, 'clone', str(omz_remote), str(omz_work))
+            (omz_work / 'oh-my-zsh.sh').write_text('# omz\n')
+            (omz_work / 'tools').mkdir()
+            (omz_work / 'tools' / 'upgrade.sh').write_text('#!/usr/bin/env zsh\nexit 0\n')
+            git(omz_work, 'add', '.')
+            git(omz_work, 'commit', '-m', 'init')
+            git(omz_work, 'push', '-u', 'origin', 'master')
+            git(root, 'clone', str(omz_remote), str(omz_dir))
+            initial_sha = git(omz_dir, 'rev-parse', 'HEAD')
+
+            real_which = G['shutil'].which
+            which_with_zsh = lambda cmd, *a, **k: '/usr/bin/zsh' if cmd == 'zsh' else real_which(cmd, *a, **k)
+
+            # 同步状态：未过期
+            with patch.dict(os.environ, {'ZSH': str(omz_dir)}), \
+                    patch.object(G['shutil'], 'which', side_effect=which_with_zsh):
+                tool = M['_check_oh_my_zsh']()
+            self.assertEqual((tool.key, tool.name, tool.local, tool.latest),
+                             ('oh-my-zsh', 'Oh My Zsh', initial_sha[:7], initial_sha[:7]))
+            self.assertFalse(tool.outdated)
+            self.assertEqual(tool.update_cmd, ['zsh', str(omz_dir / 'tools' / 'upgrade.sh'), '-v', 'minimal'])
+
+            # 远程新增提交：判定可更新
+            (omz_work / 'oh-my-zsh.sh').write_text('# omz v2\n')
+            git(omz_work, 'commit', '-am', 'v2')
+            git(omz_work, 'push', 'origin', 'master')
+            new_sha = git(omz_work, 'rev-parse', 'HEAD')
+            with patch.dict(os.environ, {'ZSH': str(omz_dir)}), \
+                    patch.object(G['shutil'], 'which', side_effect=which_with_zsh):
+                tool = M['_check_oh_my_zsh']()
+            self.assertTrue(tool.outdated)
+            self.assertEqual((tool.local, tool.latest), (initial_sha[:7], new_sha[:7]))
+
+            # 2. 自定义插件（git 仓库 + 非 git 目录）
+            plugin_remote = root / 'plugin-remote.git'
+            plugin_work = root / 'plugin-work'
+            custom_plugins = omz_dir / 'custom' / 'plugins'
+            custom_plugins.mkdir(parents=True)
+            (custom_plugins / 'example').mkdir()
+            git(root, 'init', '--bare', '-b', 'main', str(plugin_remote))
+            git(root, 'clone', str(plugin_remote), str(plugin_work))
+            (plugin_work / 'demo.plugin.zsh').write_text('# v1\n')
+            git(plugin_work, 'add', '.')
+            git(plugin_work, 'commit', '-m', 'v1')
+            git(plugin_work, 'push', '-u', 'origin', 'main')
+            plugin_dir = custom_plugins / 'zsh-syntax-highlighting'
+            git(root, 'clone', str(plugin_remote), str(plugin_dir))
+
+            with patch.dict(os.environ, {'ZSH': str(omz_dir)}, clear=False):
+                os.environ.pop('ZSH_CUSTOM', None)
+                discovered = M['_discover_omz_custom']()
+            self.assertEqual([(k, d.name) for k, _, d in discovered],
+                             [('plugins', 'zsh-syntax-highlighting')])
+
+            # 远程更新后检测并执行 pull --ff-only
+            (plugin_work / 'demo.plugin.zsh').write_text('# v2\n')
+            git(plugin_work, 'commit', '-am', 'v2')
+            git(plugin_work, 'push', 'origin', 'main')
+            plugin_new = git(plugin_work, 'rev-parse', 'HEAD')
+            tool = M['_check_omz_custom']('plugins', 'Oh My Zsh 自定义插件', plugin_dir)
+            self.assertTrue(tool.outdated)
+            self.assertEqual(tool.latest, plugin_new[:7])
+            self.assertEqual(tool.update_cmd, ['git', '-C', str(plugin_dir), 'pull', '--ff-only', 'origin', 'main'])
+            ok, _ = M['run_update'](tool)
+            self.assertTrue(ok)
+            self.assertEqual(git(plugin_dir, 'rev-parse', 'HEAD'), plugin_new)
+
+            # 本地领先远程：不判定为可更新
+            (plugin_dir / 'local.txt').write_text('ahead\n')
+            git(plugin_dir, 'add', 'local.txt')
+            git(plugin_dir, 'commit', '-m', 'local ahead')
+            ahead_tool = M['_check_omz_custom']('plugins', 'Oh My Zsh 自定义插件', plugin_dir)
+            self.assertFalse(ahead_tool.outdated)
+
+            # 分离 HEAD：标记未知
+            git(plugin_dir, 'checkout', '--detach', 'HEAD')
+            detached_tool = M['_check_omz_custom']('plugins', 'Oh My Zsh 自定义插件', plugin_dir)
+            self.assertEqual(detached_tool.state, 'unknown')
+            self.assertFalse(detached_tool.outdated)
+
+    def test_nvm_checks_github_release_and_updates_via_git_checkout(self):
+        import subprocess
+        from tempfile import TemporaryDirectory
+
+        def git(cwd, *args):
+            return subprocess.run(
+                ['git', '-C', str(cwd), *args],
+                check=True, capture_output=True, text=True,
+                env=dict(os.environ, GIT_AUTHOR_NAME='Test', GIT_AUTHOR_EMAIL='t@e.st',
+                         GIT_COMMITTER_NAME='Test', GIT_COMMITTER_EMAIL='t@e.st'),
+            ).stdout.strip()
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            remote = root / 'nvm-remote.git'
+            work = root / 'nvm-work'
+            nvm_dir = root / 'nvm'
+            git(root, 'init', '--bare', '-b', 'master', str(remote))
+            git(root, 'clone', str(remote), str(work))
+            (work / 'nvm.sh').write_text('# nvm 0.40.4\n')
+            git(work, 'add', '.')
+            git(work, 'commit', '-m', 'v0.40.4')
+            git(work, 'tag', 'v0.40.4')
+            git(work, 'push', '-u', 'origin', 'master', '--tags')
+            git(root, 'clone', str(remote), str(nvm_dir))
+            git(nvm_dir, 'checkout', 'v0.40.4')
+
+            # 远程发布 v0.42.0
+            (work / 'nvm.sh').write_text('# nvm 0.42.0\n')
+            git(work, 'commit', '-am', 'v0.42.0')
+            git(work, 'tag', 'v0.42.0')
+            git(work, 'push', 'origin', 'master', '--tags')
+
+            with patch.dict(os.environ, {'NVM_DIR': str(nvm_dir)}), \
+                    patch.dict(G, _github_latest_tag=lambda repo: 'v0.42.0'):
+                tool = M['_check_nvm']()
+            self.assertEqual((tool.key, tool.name, tool.local, tool.latest),
+                             ('nvm', 'nvm', 'v0.40.4', 'v0.42.0'))
+            self.assertTrue(tool.outdated)
+            ok, msg = M['run_update'](tool)
+            self.assertTrue(ok, msg)
+            self.assertEqual(git(nvm_dir, 'describe', '--tags', '--exact-match'), 'v0.42.0')
+
+            # 未安装（无 .git）返回 None
+            plain_dir = root / 'not-git'
+            plain_dir.mkdir()
+            (plain_dir / 'nvm.sh').write_text('# plain\n')
+            with patch.dict(os.environ, {'NVM_DIR': str(plain_dir)}):
+                self.assertIsNone(M['_check_nvm']())
+
+    def test_starship_checks_standalone_release_and_skips_package_managers(self):
+        import subprocess
+        from tempfile import TemporaryDirectory
+        spec = next(s for s in G['SELF_SPECS'] if s[0] == 'starship')
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            standalone = bin_dir / 'starship'
+            standalone.touch()
+
+            with patch.object(G['shutil'], 'which', return_value=str(standalone)), \
+                    patch.dict(G, _cmd_version=lambda cmd: 'starship 1.28.0\nbranch:\nbuild_time:2026',
+                               _github_latest_tag=lambda repo: 'v1.28.1'):
+                tool = M['_check_one'](spec)
+            self.assertEqual((tool.local, tool.latest), ('starship 1.28.0', '1.28.1'))
+            self.assertTrue(tool.outdated)
+            self.assertEqual(tool.update_cmd[-1], str(bin_dir.resolve()))
+
+            # 验证更新脚本以 -y -b <原目录> 调用下载的安装脚本
+            fake_bin = root / 'fake'
+            fake_bin.mkdir()
+            result = root / 'result'
+            curl = fake_bin / 'curl'
+            curl.write_text("#!/bin/sh\nfor last; do :; done\nprintf '%s\n' 'printf \"%s\" \"$*\" > \"$TEST_RESULT\"' > \"$last\"\n")
+            curl.chmod(0o755)
+            completed = subprocess.run(
+                tool.update_cmd,
+                env=dict(os.environ, PATH=str(fake_bin) + ':/usr/bin:/bin', TEST_RESULT=str(result)),
+                capture_output=True, text=True,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(result.read_text(), '-y -b %s' % bin_dir.resolve())
+
+            for managed_parts in [
+                ('opt', 'homebrew', 'Cellar', 'starship', '1.28.1', 'bin', 'starship'),
+                ('opt', 'homebrew', 'Caskroom', 'starship', '1.28.1', 'starship'),
+                ('home', '.cargo', 'bin', 'starship'),
+            ]:
+                managed_target = root.joinpath(*managed_parts)
+                managed_target.parent.mkdir(parents=True, exist_ok=True)
+                managed_target.touch()
+                with self.subTest(managed=managed_parts), \
+                        patch.object(G['shutil'], 'which', return_value=str(managed_target)):
+                    self.assertIsNone(M['_check_one'](spec))
+
+    def test_github_latest_tag_parses_redirect_and_rejects_invalid(self):
+        import urllib.error
+        G['_http_cache'].clear()
+
+        def make_opener(location):
+            opener = Mock()
+            opener.open.side_effect = urllib.error.HTTPError(
+                'https://github.com/nvm-sh/nvm/releases/latest', 302, 'Found',
+                {'Location': location}, None,
+            )
+            return opener
+
+        with patch.object(G['urllib'].request, 'build_opener',
+                          return_value=make_opener('https://github.com/nvm-sh/nvm/releases/tag/v0.42.0')):
+            self.assertEqual(M['_github_latest_tag']('nvm-sh/nvm'), 'v0.42.0')
+
+        G['_http_cache'].clear()
+        for bad_location in ('https://github.com/demo/repo/releases',
+                             'https://github.com/demo/repo/releases/tag/nightly'):
+            with self.subTest(location=bad_location), \
+                    patch.object(G['urllib'].request, 'build_opener', return_value=make_opener(bad_location)):
+                with self.assertRaises(RuntimeError):
+                    M['_github_latest_tag']('demo/repo')
 
     def test_claude_checks_native_release_channel_and_npm_fallback(self):
         from tempfile import TemporaryDirectory

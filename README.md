@@ -6,7 +6,7 @@
 
 - Homebrew formula、cask 和依赖包清单（检查前同步 Homebrew 索引与第三方 tap）。
 - 当前 npm 全局目录中的直接安装包清单。
-- Bun、rustup、Rust、uv、OpenCode、Pi、Claude Code、Codex CLI、fx、Antigravity CLI（`agy`）、Cua Driver 和通过 uv 安装的 Browser Use 的版本检查。
+- Bun、rustup、Rust、uv、OpenCode、Pi、Claude Code、Codex CLI、fx、Antigravity CLI（`agy`）、Cua Driver、Oh My Zsh 及自定义插件/主题、nvm、独立安装的 Starship 和全部通过 `uv tool` 安装的工具的版本检查。
 - 深色、浅色、跟随终端三种主题，名称搜索、来源与状态筛选。
 - 更新前确认，逐项显示等待、执行、下载、安装及成功或失败状态，保留本次会话的结果。
 
@@ -16,6 +16,10 @@
 Claude Code 原生安装默认查询官方发布源 `downloads.claude.ai/claude-code-releases/`（遵循 `~/.claude/settings.json` 中的 `autoUpdatesChannel`，默认 `latest`）；通过 npm 安装时查询 `@anthropic-ai/claude-code`。
 Codex CLI 独立安装查询官方发布源 `releases.openai.com/codex/channels/latest`，确认更新后执行 `codex update`；若通过 Homebrew 或 npm 安装则交由对应包管理器检查与更新。
 fx 通过 `fx --version` 读取本地版本，按 `fx config get update_channel` 选择的渠道查询 `releases.fx.sh`：stable 读取 `latest.txt`，dev 读取 `dev.json` 并比较提交前缀；确认更新后执行 `fx upgrade`。
+Oh My Zsh 检查 `$ZSH`（默认 `~/.oh-my-zsh`）与对应远程分支的最新提交，确认更新后执行 `zsh "$ZSH/tools/upgrade.sh" -v minimal`；`$ZSH_CUSTOM/plugins/*` 与 `$ZSH_CUSTOM/themes/*` 下的 Git 仓库会单独检查跟踪分支并用 `git pull --ff-only` 更新。
+nvm 检查 `$NVM_DIR`（默认 `~/.nvm`）的当前版本标签并与 GitHub 最新发布版本比较，确认更新后通过 `git fetch --tags` 与 `git checkout <tag>` 切换版本，不修改 shell 配置。
+Starship 独立安装查询 GitHub 最新发布版本并通过官方安装脚本更新至原目录；若由 Homebrew 或 Cargo 安装则交由对应包管理器管理，不重复显示。
+通过 `uv tool list` 识别所有当前 PATH 中由 uv 管理的工具（含 `browser-use`），查询 PyPI 最新版本并用 `uv tool upgrade`（或对固定版本执行 `uv tool install <pkg>==<新版本>`）更新。
 
 ## 浏览器与桌面自动化工具
 
